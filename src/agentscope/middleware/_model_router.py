@@ -107,18 +107,20 @@ class ModelRouterMiddleware(MiddlewareBase):
             ),
         )
         routed = agent.state.middle_context.get(key, {})
-        agent.model = self._models.get(
-            None if new_reply else routed.get(agent.state.reply_id),
-            original_model,
-        )
         try:
+            # Select before the agent processes incoming attachments, which
+            # are converted according to the active model's input capabilities.
+            name = (
+                await self._route(
+                    self._latest_user_text(input_kwargs["inputs"]),
+                )
+                if new_reply
+                else routed.get(agent.state.reply_id)
+            )
+            agent.model = self._models.get(name, original_model)
             async for event in next_handler(**input_kwargs):
                 if isinstance(event, ReplyStartEvent):
-                    name = await self._route(
-                        self._latest_user_text(input_kwargs["inputs"]),
-                    )
                     agent.state.middle_context[key] = {event.reply_id: name}
-                    agent.model = self._models.get(name, original_model)
                 yield event
         finally:
             agent.model = original_model

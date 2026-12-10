@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=protected-access
 """Tests for the model router middleware."""
 from typing import Any, Mapping
 from unittest import IsolatedAsyncioTestCase
@@ -287,9 +288,9 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
         async for _ in agent.reply_stream():
             pass
 
-        # Both replies are entered on the agent's own model; the routed model
-        # only becomes visible once ReplyStartEvent has been handled.
-        self.assertListEqual(spy.seen, [self.primary, self.primary])
+        # The first reply uses its selected model from entry; a new reply
+        # without input falls back to the agent's own model.
+        self.assertListEqual(spy.seen, [self.reasoning, self.primary])
         self.assertIs(agent.model, self.primary)
 
     async def test_new_reply_is_gated_by_its_own_routing(self) -> None:
@@ -340,6 +341,85 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_media_is_gated_by_the_selected_model(self) -> None:
+        """Prepare attachments using the selected model's capabilities."""
+        # A valid 1x1 PNG; neither routing nor formatting needs a network call.
+        image = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+            "/x8AAwMCAO+aO1sAAAAASUVORK5CYII="
+        )
+        prompt = "Describe this image."
+        for supports_image in (True, False):
+            with self.subTest(supports_image=supports_image):
+                self.primary.formatter = OpenAIChatFormatter(
+                    input_types=(
+                        ["text/plain"]
+                        if supports_image
+                        else ["text/plain", "image/png"]
+                    ),
+                )
+                self.reasoning.formatter = OpenAIChatFormatter(
+                    input_types=(
+                        ["text/plain", "image/png"]
+                        if supports_image
+                        else ["text/plain"]
+                    ),
+                )
+                self.primary.context_size = 100000
+                self.reasoning.context_size = 100000
+                middleware = ModelRouterMiddleware(
+                    _MockClassifier(["reasoning"]),
+                    self.candidates,
+                )
+
+                with patch.object(
+                    self.reasoning,
+                    "_call_api",
+                    wraps=self.reasoning._call_api,
+                ) as model_call:
+                    agent, called = await self._reply(
+                        middleware,
+                        [
+                            TextBlock(text=prompt),
+                            DataBlock(
+                                source=Base64Source(
+                                    data=image,
+                                    media_type="image/png",
+                                ),
+                            ),
+                        ],
+                    )
+
+                self.assertListEqual(called, ["reasoning-model"])
+                model_call.assert_awaited_once()
+                messages = model_call.call_args.kwargs["messages"]
+                user_msg = [_ for _ in messages if _.role == "user"][-1]
+                self.assertIsInstance(
+                    user_msg.content[-1],
+                    DataBlock if supports_image else TextBlock,
+                )
+                formatted = await self.reasoning.formatter.format([user_msg])
+                attachment = (
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image}"},
+                    }
+                    if supports_image
+                    else {
+                        "type": "text",
+                        "text": (
+                            "<system-reminder>An unsupported input file "
+                            "is attached with media type "
+                            "'image/png'.</system-reminder>"
+                        ),
+                    }
+                )
+                self.assertListEqual(
+                    formatted[0]["content"],
+                    [{"type": "text", "text": prompt}, attachment],
+                )
+                self.assertIs(agent.model, self.primary)
 
     async def test_chat_model_routes_with_structured_output(self) -> None:
         """A chat model routes through a structured choice."""
